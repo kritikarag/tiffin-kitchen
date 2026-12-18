@@ -215,6 +215,7 @@ Everything runs as one Next.js app, so there is one thing to deploy.
 | Home page `/` | One line on what it is, then two days to tap through, each moment showing the real screen: the cook's day (Lakshmi, in Kannada) and her customer's (Priya: reading the menu, speaking a note, paying by UPI, tracking, confirming delivery, ordering again), how the agent and its eleven tools work, the guardrails, and a before and after. In any of the nine languages, with a button to the demo kitchen always in reach |
 | Owner page `/owner` | Records speech into an editable box, sends menu photos, shows and speaks replies, shows Yes and No buttons, and lists today's orders |
 | Agent route `/api/agent` | Runs the Claude loop and enforces the confirmation gate |
+| Voice route `/api/agent/stream` | The same turn, with Claude's reply and each tool step streamed to the page as they happen, for the voice agent |
 | Tools | The only code that can change data or call GoDaddy |
 | Kitchen list `/k` | Every live kitchen with today's dishes, lowest price and whether it's open |
 | Menu page `/k/[slug]` | Server-rendered menu in the customer's language, with the order form |
@@ -262,6 +263,24 @@ Each reply from `/api/agent` carries a `steps` list next to the text: one entry 
 ![Confirmation gate](docs/2-confirmation-gate.png)
 
 When Claude asks for a tool that needs a Yes, the app does not run it. It checks the input without changing anything, saves the request with the conversation, and tells Claude the action is waiting. Claude reads it back to her and the page shows Yes and No buttons. The tool runs only when a separate Yes tap arrives. If she taps No, or says something else instead, nothing changes.
+
+### The voice agent
+
+Tapping **Talk to me** on the owner page starts a hands-free spoken conversation, built as a real-time streaming pipeline around the same agent:
+
+```
+microphone ─► speech-to-text ─► end-of-turn detection ─► Claude agent (tools) ─► streamed reply
+     ▲                                                                              │
+     └──── barge-in: she starts talking, the voice stops ◄── sentence-by-sentence text-to-speech
+```
+
+- **Always listening.** Recognition sessions restart by themselves, so she never taps to speak.
+- **End-of-turn detection.** When she has been quiet for about a second after speaking, her words are sent as a turn.
+- **Streaming.** `/api/agent/stream` streams Claude's reply as newline-delimited JSON. The page cuts it into sentences and speaks each one as soon as it is complete, so she hears the start of the answer while Claude is still writing the rest, or still running tools.
+- **Barge-in.** If she speaks over the assistant, it stops talking and her words become the next turn. Words that match what the assistant just said are ignored, since the phone's microphone also hears its own speaker.
+- **Spoken Yes and No.** When an action is waiting for her Yes, a short exact answer ("haan", "yes", "ಹೌದು", "nahin", "ಬೇಡ" and others in each language) confirms or cancels it. This is a fixed list, not a model's guess; anything longer goes to Claude as a normal message and, as with typing, drops the waiting action rather than running it.
+
+Speech-to-text and text-to-speech use the browser's built-in engines, so the voice agent costs nothing extra. They sit behind `src/app/owner/voice.ts`, so a streaming speech service could replace them without changing the loop in `src/app/owner/voiceAgent.ts`. The original tap-to-speak dictation, with its editable box, is still there for owners who want to check their words before sending.
 
 ### Menu photos
 
@@ -401,11 +420,12 @@ Voice input works best in Chrome, and the microphone only works on `localhost` o
 
 ```bash
 npm run test:agent
+npm run test:voice
 ```
 
 This runs the whole launch flow against the database with a scripted stand-in for Claude, so it needs no API key and costs nothing. It checks 14 behaviours: the interview, bad tool input being corrected, the confirmation gate holding writes, Yes and No, speaking instead of answering, publishing, the daily menu, a real customer order counting one dabba, exact totals, cancelling (which returns the dabba), changing kitchen details only after Yes, allergy notes being flagged and plain ones not, marking dabbas returned, delivery stages and what the customer sees in My orders and on WhatsApp, sold out, and the eight-round limit. On every request it also checks the two rules Claude's API enforces: roles alternate, and every tool result answers the request right before it.
 
-The full flow has also been run with the real Claude in Kannada and English, including a photographed menu, which found and fixed real bugs: the confirmation step, translations, and empty replies when Claude's thinking used up its reply budget. Voice behaviour (pauses, editing, discard, and phones whose voice list loads late) is checked in a browser with a simulated microphone.
+The full flow has also been run with the real Claude in Kannada and English, including a photographed menu, which found and fixed real bugs: the confirmation step, translations, and empty replies when Claude's thinking used up its reply budget. Voice behaviour (pauses, editing, discard, and phones whose voice list loads late) is checked in a browser with a simulated microphone. `test:voice` checks the voice agent's streaming: Claude's words and steps arrive as events in order and add up to the same reply, replies are cut into sentences while they stream (a decimal point is not a full stop; Hindi's danda is), barge-in stops queued speech at once, and spoken Yes/No accepts only exact short answers.
 
 ## 12. Deploying to GoDaddy
 

@@ -32,6 +32,9 @@ export type ModelRequest = {
   forceTool?: string; // make Claude answer by calling this one tool (used to get structured JSON back)
   maxTokens?: number;
   fast?: boolean; // use the fast model (CLAUDE_FAST_MODEL): for short, simple jobs like translation
+  // When set, Claude's reply is streamed and each new piece of text is passed here as it is written.
+  // The voice agent uses this to start speaking after the first sentence instead of waiting for the whole reply.
+  onText?: (delta: string) => void;
 };
 export type ModelResponse = { content: (TextBlock | ToolUseBlock)[] };
 
@@ -43,7 +46,7 @@ let client: Anthropic | undefined;
 
 export const callClaude: ModelCall = async (request) => {
   client ??= new Anthropic(); // reads ANTHROPIC_API_KEY from the environment
-  const response = await client.messages.create({
+  const params = {
     model: request.fast ? (process.env.CLAUDE_FAST_MODEL ?? "claude-haiku-5-5") : (process.env.CLAUDE_MODEL ?? "claude-sonnet-5-5"),
     // The budget covers Claude's thinking as well as its reply. 1024 was too small: a long cooking list
     // in Kannada ran out after the thinking, and the reply came back empty.
@@ -52,7 +55,17 @@ export const callClaude: ModelCall = async (request) => {
     messages: request.messages,
     tools: request.tools,
     ...(request.forceTool ? { tool_choice: { type: "tool" as const, name: request.forceTool } } : {}),
-  });
+  };
+  let response: Anthropic.Message;
+  if (request.onText) {
+    // Same request, streamed: text arrives piece by piece, and finalMessage() gives the complete reply
+    // (text and tool calls) exactly as create() would.
+    const stream = client.messages.stream(params);
+    stream.on("text", request.onText);
+    response = await stream.finalMessage();
+  } else {
+    response = await client.messages.create(params);
+  }
   if (!response.content.some((b) => (b.type === "text" && b.text) || b.type === "tool_use")) {
     console.warn("Claude returned no text or tool call", { stop_reason: response.stop_reason, blocks: response.content.map((b) => b.type) });
   }

@@ -185,6 +185,33 @@ export async function speak(text: string, lang: OwnerLang): Promise<boolean> {
   return true;
 }
 
+// Builds one utterance in her language without playing it, for the voice agent's sentence queue.
+// Returns null when the phone lists voices and none is for this language.
+export async function utteranceFor(text: string, lang: OwnerLang): Promise<SpeechSynthesisUtterance | null> {
+  if (typeof window === "undefined" || !("speechSynthesis" in window) || !text) return null;
+  const list = await voices();
+  const voice = match(list, lang);
+  if (list.length > 0 && !voice) return null;
+  const utterance = new SpeechSynthesisUtterance(text);
+  if (voice) utterance.voice = voice;
+  utterance.lang = voice?.lang ?? SPEECH_TAG[lang];
+  utterance.rate = 0.95;
+  return utterance;
+}
+
+// The recognition constructor, for the voice agent's own always-on listening loop.
+export function newRecognition(lang: OwnerLang): Recognition | null {
+  const Ctor = recognitionConstructor();
+  if (!Ctor) return null;
+  const r = new Ctor();
+  r.lang = SPEECH_TAG[lang];
+  r.interimResults = true;
+  r.continuous = false; // see listen(): Chrome on Android repeats words in continuous mode, so sessions are restarted instead
+  r.maxAlternatives = 1;
+  return r;
+}
+export type { Recognition };
+
 export function stopSpeaking() {
   if (typeof window !== "undefined" && "speechSynthesis" in window) window.speechSynthesis.cancel();
 }

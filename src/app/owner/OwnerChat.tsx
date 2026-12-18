@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { canListen, canSpeak, listen, speak, stopSpeaking, type Listening, type OwnerLang } from "./voice";
+import { VoiceAgent, type VoiceState } from "./voiceAgent";
 import type { AgentStep } from "@/lib/agent";
 import AgentSteps from "./AgentSteps";
 import CameraSheet from "./CameraSheet";
@@ -75,6 +76,62 @@ export default function OwnerChat() {
   const session = useRef<Listening | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const t = ownerLabels(lang);
+
+  // The hands-free voice agent (voiceAgent.ts). Refs give its callbacks the latest values without
+  // recreating it on every render.
+  const [voiceState, setVoiceState] = useState<VoiceState>("off");
+  const voiceOn = voiceState !== "off";
+  const agent = useRef<VoiceAgent | null>(null);
+  const langRef = useRef(lang);
+  const pendingRef = useRef<Pending>(null);
+  const labelsRef = useRef(t);
+  useEffect(() => {
+    langRef.current = lang;
+    pendingRef.current = pending;
+    labelsRef.current = t;
+  });
+
+  function startTalking() {
+    session.current?.cancel(); // the dictation mic and the voice agent never listen at the same time
+    stopSpeaking();
+    setError(null);
+    setListening(false);
+    agent.current ??= new VoiceAgent({
+      lang: () => langRef.current,
+      token: () => token.current,
+      hasPending: () => pendingRef.current != null,
+      onState: setVoiceState,
+      onPartial: setPartial,
+      onOwnerTurn: (text, kind) => {
+        const shown = kind === "confirm" && text === "" ? `✓ ${labelsRef.current.yes}` : kind === "cancel" && text === "" ? `✗ ${labelsRef.current.no}` : text;
+        setError(null);
+        setPending(null);
+        // Her words, then an empty assistant line that fills in as the reply streams.
+        setLines((l) => [...l, { from: "owner", text: shown }, { from: "agent", text: "", steps: [] }]);
+      },
+      onAgentText: (soFar) => setLines((l) => updateLast(l, (line) => ({ ...line, text: soFar }))),
+      onStep: (step) => setLines((l) => updateLast(l, (line) => ({ ...line, steps: [...(line.steps ?? []), step] }))),
+      onDone: (result) => {
+        token.current = result.token;
+        write(TOKEN_KEY, result.token);
+        setPending(result.pending);
+        // The fallback reply is not streamed; anything streamed is already on screen.
+        setLines((l) => updateLast(l, (line) => ({ ...line, text: line.text || result.reply })));
+      },
+      onError: (reason, message) => {
+        const labels = labelsRef.current;
+        setError(reason === "server" ? (message ?? labels.network) : { "no-permission": labels.noPermission, network: labels.network, "no-mic": labels.noMic }[reason]);
+        setLines((l) => (l.length && l[l.length - 1].from === "agent" && !l[l.length - 1].text && !l[l.length - 1].steps?.length ? l.slice(0, -1) : l));
+      },
+    });
+    agent.current.start();
+  }
+
+  function stopTalking() {
+    agent.current?.stop();
+    setPartial("");
+  }
+
   // Stable, so the new-order alert keeps one timer across renders.
   const getToken = useCallback(() => token.current, []);
 
@@ -103,6 +160,7 @@ export default function OwnerChat() {
   }, [lines, pending, partial]);
   useEffect(() => () => {
     session.current?.cancel();
+    agent.current?.stop();
     stopSpeaking();
   }, []);
 
@@ -236,6 +294,7 @@ export default function OwnerChat() {
   }
 
   function startOver() {
+    agent.current?.stop();
     stopSpeaking();
     token.current = null;
     write(TOKEN_KEY, null);
@@ -280,7 +339,7 @@ export default function OwnerChat() {
       <label className={styles.languagePick}>
         <Icon name="globe" />
         <span className={styles.visuallyHidden}>Language</span>
-        <select value={lang} onChange={(e) => chooseLanguage(e.target.value as OwnerLang)} disabled={listening}>
+        <select value={lang} onChange={(e) => chooseLanguage(e.target.value as OwnerLang)} disabled={listening || voiceOn}>
           {LANGUAGES.map((l) => (
             <option key={l.code} value={l.code} lang={l.code}>
               {l.label}
@@ -317,14 +376,22 @@ export default function OwnerChat() {
             </div>
           ),
         )}
-        {listening && <p className={styles.ownerLive}>{partial || "…"}</p>}
+        {(listening || (voiceOn && partial)) && <p className={styles.ownerLive}>{partial || "…"}</p>}
         {busy && <p className={styles.agent}>…</p>}
         {pending && (
           <div className={styles.confirm}>
-            <button type="button" className={styles.yes} onClick={() => send({ type: "confirm" }, `✓ ${t.yes}`)}>
+            <button
+              type="button"
+              className={styles.yes}
+              onClick={() => (voiceOn ? agent.current?.submit("confirm", `✓ ${t.yes}`) : send({ type: "confirm" }, `✓ ${t.yes}`))}
+            >
               <Icon name="check" /> {t.yes}
             </button>
-            <button type="button" className={styles.no} onClick={() => send({ type: "cancel" }, `✗ ${t.no}`)}>
+            <button
+              type="button"
+              className={styles.no}
+              onClick={() => (voiceOn ? agent.current?.submit("cancel", `✗ ${t.no}`) : send({ type: "cancel" }, `✗ ${t.no}`))}
+            >
               <Icon name="x" /> {t.no}
             </button>
           </div>
@@ -355,7 +422,33 @@ export default function OwnerChat() {
       )}
 
       <div className={styles.controls}>
-        {micAvailable ? (
+        {micAvailable && voiceOn && (
+          <>
+            <div className={styles.micRow}>
+              <button
+                type="button"
+                className={voiceState === "listening" ? styles.micOn : styles.mic}
+                onClick={() => agent.current?.interrupt()} // while it talks, a tap stops the voice too
+                aria-live="polite"
+              >
+                <span className={styles.micIcon} aria-hidden="true">
+                  <Icon name={voiceState === "speaking" ? "volume" : voiceState === "thinking" ? "clock" : "mic"} size="1em" />
+                </span>
+                <span>{voiceState === "speaking" ? t.talkSpeaking : voiceState === "thinking" ? t.talkThinking : t.talkListening}</span>
+              </button>
+              <button type="button" className={styles.micCancel} onClick={stopTalking} aria-label={t.talkStop} title={t.talkStop}>
+                <Icon name="x" />
+              </button>
+            </div>
+            <p className={styles.draftHint}>{t.talkTip}</p>
+          </>
+        )}
+        {micAvailable && !voiceOn && !listening && (
+          <button type="button" className={styles.talkButton} onClick={startTalking} disabled={busy}>
+            <Icon name="volume" /> {t.talk}
+          </button>
+        )}
+        {voiceOn ? null : micAvailable ? (
           <div className={styles.micRow}>
             <button
               type="button"
@@ -442,4 +535,10 @@ export default function OwnerChat() {
       </div>
     </div>
   );
+}
+
+// Replaces the last line (the assistant's reply being streamed) without touching the rest.
+function updateLast(lines: Line[], change: (line: Line) => Line): Line[] {
+  if (lines.length === 0 || lines[lines.length - 1].from !== "agent") return lines;
+  return [...lines.slice(0, -1), change(lines[lines.length - 1])];
 }

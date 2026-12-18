@@ -30,6 +30,9 @@ export type AgentReply = {
   kitchenId: number | null;
 };
 
+// What the streaming route sends to the page while a turn is still running.
+export type AgentEvent = { type: "text"; delta: string } | { type: "step"; step: AgentStep };
+
 // "yes" and "no" arrive as their own turn types so the confirmation never depends on reading free text.
 export type OwnerTurn = (
   | { type: "message"; text: string; image?: ImageBlock["source"] }
@@ -229,10 +232,22 @@ const asResult = (toolUseId: string, ok: boolean, data: unknown): ToolResultBloc
 
 // ---- the loop ------------------------------------------------------------------------------------
 
-export async function handleOwnerTurn(token: string | null, turn: OwnerTurn, model: ModelCall): Promise<AgentReply> {
+// onEvent is optional: the plain JSON route leaves it out and gets the whole reply at the end; the voice
+// route passes it to receive Claude's words and each step as they happen.
+export async function handleOwnerTurn(
+  token: string | null,
+  turn: OwnerTurn,
+  model: ModelCall,
+  onEvent?: (event: AgentEvent) => void,
+): Promise<AgentReply> {
   const convo = await loadConversation(token);
 
   const steps: AgentStep[] = [];
+  const addStep = (step: AgentStep) => {
+    steps.push(step);
+    onEvent?.({ type: "step", step });
+  };
+  const onText = onEvent ? (delta: string) => onEvent({ type: "text", delta }) : undefined;
 
   // Step 1: turn what the owner did into the next user message.
   if (convo.pending && turn.type !== "message") {
@@ -244,7 +259,7 @@ export async function handleOwnerTurn(token: string | null, turn: OwnerTurn, mod
         ? await runTool(action.name, action.input, { kitchenId: convo.kitchenId, model })
         : { ok: true, data: { status: "cancelled_by_owner", note: "Nothing was changed." } };
     if (result.kitchenId != null) convo.kitchenId = result.kitchenId;
-    steps.push({ tool: action.name, status: turn.type !== "confirm" ? "cancelled" : result.ok ? "done" : "failed", info: stepInfo(action.name, action.input, turn.type === "confirm" ? result.data : action.summary) });
+    addStep({ tool: action.name, status: turn.type !== "confirm" ? "cancelled" : result.ok ? "done" : "failed", info: stepInfo(action.name, action.input, turn.type === "confirm" ? result.data : action.summary) });
     // The original tool_use was already answered ("awaiting_owner_confirmation") in an earlier turn, and
     // Claude has replied since. A tool_result may only follow its own tool_use, so the outcome comes back
     // as an ordinary user message instead.
@@ -282,6 +297,7 @@ export async function handleOwnerTurn(token: string | null, turn: OwnerTurn, mod
       system: `${SYSTEM_PROMPT}\n\nCurrent state:\n${await contextBlock(convo.kitchenId)}${screenLanguageNote(turn.screenLanguage)}`,
       messages: convo.messages,
       tools: toolDefinitions,
+      onText,
     });
     // Only text and tool calls count as an answer; thinking alone (for example when Claude runs out of
     // tokens) is not stored, because the fallback below then closes the turn instead.
@@ -304,7 +320,7 @@ export async function handleOwnerTurn(token: string | null, turn: OwnerTurn, mod
         const check = await runTool(call.name, call.input, { kitchenId: convo.kitchenId, model, dryRun: true });
         if (check.ok) {
           convo.pending = { toolUseId: call.id, name: call.name, input: call.input, summary: check.data };
-          steps.push({ tool: call.name, status: "waiting", info: stepInfo(call.name, call.input, check.data) });
+          addStep({ tool: call.name, status: "waiting", info: stepInfo(call.name, call.input, check.data) });
           results.push(asResult(call.id, true, { status: "awaiting_owner_confirmation", will_do: check.data }));
         } else {
           results.push(asResult(call.id, false, check.data)); // bad input: let Claude fix it first
@@ -316,7 +332,7 @@ export async function handleOwnerTurn(token: string | null, turn: OwnerTurn, mod
         const result = await runTool(call.name, call.input, { kitchenId: convo.kitchenId, model });
         results.push(asResult(call.id, result.ok, result.data));
         // A failed step is shown only for real problems; input Claude corrects on its own stays out of sight.
-        if (result.ok) steps.push({ tool: call.name, status: "done", info: stepInfo(call.name, call.input, result.data) });
+        if (result.ok) addStep({ tool: call.name, status: "done", info: stepInfo(call.name, call.input, result.data) });
       }
     }
     convo.messages.push({ role: "user", content: results });

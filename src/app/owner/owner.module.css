@@ -1030,3 +1030,26 @@
   color: var(--accent-dark);
   font-weight: 700;
 }
+
+/* Starts the hands-free voice agent. Secondary to the big dictation mic, so it is an outlined button. */
+.talkButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 3.25rem;
+  margin-bottom: 0.5rem;
+  border: 2px solid var(--accent);
+  border-radius: 14px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.talkButton:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
